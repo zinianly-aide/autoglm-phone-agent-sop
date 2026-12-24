@@ -13,8 +13,16 @@ import uvicorn
 
 app = FastAPI(title="AutoGLM Phone Agent Service")
 
-# 强制只使用局域网设备
-os.environ["ANDROID_SERIAL"] = "192.168.1.15:41937"
+# 配置全部来自环境变量，避免把个人设备地址写死在代码里。
+# ANDROID_SERIAL 示例：<手机局域网IP>:<adb端口> 或 USB 设备序列号；留空则用 adb 默认设备。
+ANDROID_SERIAL = os.environ.get("ANDROID_SERIAL", "")
+if ANDROID_SERIAL:
+    os.environ["ANDROID_SERIAL"] = ANDROID_SERIAL
+AUTOGLM_HOME = os.environ.get("AUTOGLM_HOME", os.path.expanduser("~/code/Open-AutoGLM"))
+AUTOGLM_BASE_URL = os.environ.get("AUTOGLM_BASE_URL", "http://127.0.0.1:8081/v1")
+AUTOGLM_MODEL = os.environ.get("AUTOGLM_MODEL", "autoglm-phone-9b")
+AUTOGLM_TIMEOUT = int(os.environ.get("AUTOGLM_TIMEOUT", "300"))
+SERVICE_PORT = int(os.environ.get("AUTOGLM_SERVICE_PORT", "9001"))
 
 
 class RunRequest(BaseModel):
@@ -47,8 +55,8 @@ async def run_agent(request: RunRequest):
     cmd = [
         "./venv/bin/python",
         "main.py",
-        "--base-url", "http://127.0.0.1:8081/v1",
-        "--model", "autoglm-phone-9b",
+        "--base-url", AUTOGLM_BASE_URL,
+        "--model", AUTOGLM_MODEL,
         request.instruction
     ]
 
@@ -57,8 +65,8 @@ async def run_agent(request: RunRequest):
             cmd,
             capture_output=True,
             text=True,
-            timeout=300,  # 5分钟超时
-            cwd="/Users/anshi/code/Open-AutoGLM",
+            timeout=AUTOGLM_TIMEOUT,
+            cwd=AUTOGLM_HOME,
             env=os.environ.copy()
         )
 
@@ -76,7 +84,7 @@ async def run_agent(request: RunRequest):
         duration = time.time() - start_time
         return RunResponse(
             success=False,
-            stderr_tail="Command timed out after 300 seconds",
+            stderr_tail=f"Command timed out after {AUTOGLM_TIMEOUT} seconds",
             duration=duration
         )
     except Exception as e:
@@ -97,6 +105,6 @@ if __name__ == "__main__":
     uvicorn.run(
         app,
         host="127.0.0.1",
-        port=9001,
+        port=SERVICE_PORT,
         log_level="info"
     )
