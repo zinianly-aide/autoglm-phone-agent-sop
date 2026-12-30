@@ -137,11 +137,11 @@ python3.11 -m venv venv
 | `AUTOGLM_SERVICE_PORT` | `9001` | 服务端口 |
 | `AUTOGLM_API_TOKEN` | 空（不鉴权） | 设置后请求需带 `X-API-Token` 头 |
 
-安装依赖并启动：
+先把本仓库克隆到固定位置（服务脚本不在 Open-AutoGLM 目录里，后面用绝对路径引用它），再用 Step 4 的 venv 安装服务依赖：
 
 ```bash
-./venv/bin/pip install fastapi uvicorn
-ANDROID_SERIAL=<你的手机序列号或IP:端口> ./venv/bin/python autoglm_service.py
+git clone https://github.com/zinianly-aide/autoglm-phone-agent-sop.git ~/code/autoglm-phone-agent-sop
+~/code/Open-AutoGLM/venv/bin/pip install fastapi uvicorn
 ```
 
 接口：
@@ -156,8 +156,10 @@ ANDROID_SERIAL=<你的手机序列号或IP:端口> ./venv/bin/python autoglm_ser
 
 ## Step 6：启动 AutoGLM Service
 
+解释器用 Open-AutoGLM 的 venv，脚本用本仓库的绝对路径，在任意目录执行都可以：
+
 ```bash
-ANDROID_SERIAL=<你的手机序列号或IP:端口> ./venv/bin/python autoglm_service.py
+ANDROID_SERIAL=<你的手机序列号或IP:端口> ~/code/Open-AutoGLM/venv/bin/python ~/code/autoglm-phone-agent-sop/autoglm_service.py
 ```
 
 ### 验证
@@ -557,9 +559,10 @@ cat phone-control/SKILL.md
 
 ### launchd (macOS)
 
-创建 `~/Library/LaunchAgents/com.autoglm.llama-server.plist`:
+用下面的命令生成 `~/Library/LaunchAgents/com.autoglm.llama-server.plist`。注意 launchd 不做变量展开，plist 里必须是展开后的绝对路径，所以用 heredoc 让 shell 在写入时把 `$HOME` 展开，不要把 `$HOME` 原样抄进 plist：
 
-```xml
+```bash
+cat > ~/Library/LaunchAgents/com.autoglm.llama-server.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -586,6 +589,7 @@ cat phone-control/SKILL.md
     <true/>
 </dict>
 </plist>
+EOF
 ```
 
 加载服务：
@@ -603,9 +607,8 @@ launchctl load ~/Library/LaunchAgents/com.autoglm.llama-server.plist
 launchctl unload ~/Library/LaunchAgents/com.autoglm.llama-server.plist
 launchctl load ~/Library/LaunchAgents/com.autoglm.llama-server.plist
 
-# 重启 AutoGLM Service
-# 在 ~/code/Open-AutoGLM 目录重新运行
-./venv/bin/python autoglm_service.py
+# 重启 AutoGLM Service（任意目录执行）
+ANDROID_SERIAL=<你的手机序列号或IP:端口> ~/code/Open-AutoGLM/venv/bin/python ~/code/autoglm-phone-agent-sop/autoglm_service.py
 ```
 
 ### 日志查看
