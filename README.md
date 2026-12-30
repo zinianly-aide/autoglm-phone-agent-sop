@@ -8,12 +8,12 @@
 
 ```
 OpenClaw (调度中心)
-    ↓ HTTP POST /run
+    ↓ HTTP POST /tasks（异步任务 API）
 AutoGLM Service (FastAPI, 127.0.0.1:9001)
     ↓ python main.py
 llama-server (VLM, 127.0.0.1:8081)
     ↓ ADB commands
-Android Device (192.168.1.15:41937)
+Android Device (ADB, ANDROID_SERIAL 指定)
 ```
 
 ## 强制技术约束
@@ -21,7 +21,7 @@ Android Device (192.168.1.15:41937)
 1. ❌ 禁止使用 Ollama 作为 Phone-VLM（仅允许 llama.cpp）
 2. ✅ 必须加载 AutoGLM-Phone-9B + 对应量化等级的 mmproj
 3. ✅ llama-server 仅监听 127.0.0.1
-4. ✅ AutoGLM 必须被封装为 HTTP 服务（/run）
+4. ✅ AutoGLM 必须被封装为 HTTP 服务（异步任务 API：POST /tasks）
 5. ❌ OpenClaw 不允许直接调用 adb
 
 ## 环境配置
@@ -67,7 +67,8 @@ llama-server --version  # 应显示 7880+
 └── AutoGLM-Phone-9B-mmproj.gguf      # mmproj 模型 (~1.7G)
 ```
 
-> 下载链接：从官方或 HuggingFace 获取对应模型
+> 下载：主模型与 mmproj 约 7.4G，下载本身可能需要较长时间，建议提前下载。
+> 官方仓库：https://github.com/zai-org/Open-AutoGLM （模型链接见其 README）
 
 ---
 
@@ -118,128 +119,45 @@ python3.11 -m venv venv
 
 ---
 
-## Step 5：封装 AutoGLM 为 HTTP Service
+## Step 5：启动 AutoGLM HTTP Service（本仓库自带）
 
-创建 `autoglm_service.py`：
+本仓库根目录的 `autoglm_service.py` 就是服务本体，不要再手工粘贴旧版代码。
+它提供异步任务 API：提交立即返回 task_id，可查状态、可取消、单设备串行排队；
+旧的同步 `/run` 仍保留兼容。
 
-```python
-#!/usr/bin/env python3
-"""
-AutoGLM HTTP Service
-暴露 /run 接口供 OpenClaw 调用
-"""
-import subprocess
-import time
-import os
-from fastapi import FastAPI
-from pydantic import BaseModel
-from typing import Optional
-import uvicorn
+配置全部走环境变量（都有默认值）：
 
-app = FastAPI(title="AutoGLM Phone Agent Service")
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `ANDROID_SERIAL` | 空（adb 默认设备） | 手机序列号或 `IP:端口`，如 `192.168.1.15:41937` |
+| `AUTOGLM_HOME` | `~/code/Open-AutoGLM` | Open-AutoGLM 目录 |
+| `AUTOGLM_BASE_URL` | `http://127.0.0.1:8081/v1` | llama-server 地址 |
+| `AUTOGLM_MODEL` | `autoglm-phone-9b` | 模型名 |
+| `AUTOGLM_TIMEOUT` | `300` | 单任务超时秒数 |
+| `AUTOGLM_SERVICE_PORT` | `9001` | 服务端口 |
+| `AUTOGLM_API_TOKEN` | 空（不鉴权） | 设置后请求需带 `X-API-Token` 头 |
 
-# 强制只使用局域网设备（根据实际情况修改）
-os.environ["ANDROID_SERIAL"] = "192.168.1.15:41937"
-
-
-class RunRequest(BaseModel):
-    instruction: str
-
-
-class RunResponse(BaseModel):
-    success: bool
-    stdout_tail: Optional[str] = None
-    stderr_tail: Optional[str] = None
-    duration: float
-
-
-@app.post("/run", response_model=RunResponse)
-async def run_agent(request: RunRequest):
-    """
-    执行 AutoGLM Phone Agent
-
-    Args:
-        instruction: 自然语言手机操作指令
-
-    Returns:
-        success: 是否成功
-        stdout_tail: 标准输出（末尾部分）
-        stderr_tail: 标准输出（末尾部分）
-        duration: 执行耗时（秒）
-    """
-    start_time = time.time()
-
-    cmd = [
-        "./venv/bin/python",
-        "main.py",
-        "--base-url", "http://127.0.0.1:8081/v1",
-        "--model", "autoglm-phone-9b",
-        request.instruction
-    ]
-
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=300,  # 5分钟超时
-            cwd="/Users/anshi/code/Open-AutoGLM",
-            env=os.environ.copy()
-        )
-
-        duration = time.time() - start_time
-        success = result.returncode == 0
-
-        return RunResponse(
-            success=success,
-            stdout_tail=result.stdout[-2000:] if result.stdout else None,
-            stderr_tail=result.stderr[-2000:] if result.stderr else None,
-            duration=duration
-        )
-
-    except subprocess.TimeoutExpired:
-        duration = time.time() - start_time
-        return RunResponse(
-            success=False,
-            stderr_tail="Command timed out after 300 seconds",
-            duration=duration
-        )
-    except Exception as e:
-        duration = time.time() - start_time
-        return RunResponse(
-            success=False,
-            stderr_tail=str(e),
-            duration=duration
-        )
-
-
-@app.get("/health")
-async def health():
-    return {"status": "ok", "service": "AutoGLM Phone Agent"}
-
-
-if __name__ == "__main__":
-    uvicorn.run(
-        app,
-        host="127.0.0.1",
-        port=9001,
-        log_level="info"
-    )
-```
-
-安装 FastAPI 和 uvicorn：
+安装依赖并启动：
 
 ```bash
 ./venv/bin/pip install fastapi uvicorn
+ANDROID_SERIAL=<你的手机序列号或IP:端口> ./venv/bin/python autoglm_service.py
 ```
+
+接口：
+
+- `POST /tasks` 提交任务，返回 `202` 和 task_id
+- `GET /tasks/{task_id}` 查询状态（queued/running/succeeded/failed/cancelled）
+- `POST /tasks/{task_id}/cancel` 取消任务
+- `POST /run` 旧同步接口（兼容保留）
+- `GET /health` 健康检查
 
 ---
 
 ## Step 6：启动 AutoGLM Service
 
 ```bash
-cd ~/code/Open-AutoGLM
-./venv/bin/python autoglm_service.py
+ANDROID_SERIAL=<你的手机序列号或IP:端口> ./venv/bin/python autoglm_service.py
 ```
 
 ### 验证
@@ -262,7 +180,7 @@ adb devices -l
 
 # 应显示类似：
 # List of devices attached
-# 192.168.1.15:41937     device product:LSA-AN00 model:LSA_AN00
+# <序列号或IP:端口>     device product:... model:...
 ```
 
 如果设备显示 `unauthorized`，需要在手机上点击"允许 USB 调试"。
@@ -272,14 +190,18 @@ adb devices -l
 ## Step 8：端到端验证
 
 ```bash
-curl -X POST http://127.0.0.1:9001/run \
+# 提交任务，拿到 task_id
+curl -X POST http://127.0.0.1:9001/tasks \
   -H "Content-Type: application/json" \
   -d '{"instruction": "回到桌面并打开系统设置"}'
+
+# 查询状态（替换为上一步返回的 task_id）
+curl http://127.0.0.1:9001/tasks/<task_id>
 ```
 
 ### 成功标准
 
-- 接口返回 `success=true`
+- 任务状态变为 `succeeded`
 - 手机界面发生真实变化（打开设置应用）
 
 ---
@@ -291,7 +213,7 @@ curl -X POST http://127.0.0.1:9001/run \
 - **model**: autoglm-phone-9b
 
 ### AutoGLM Service
-- **endpoint**: POST http://127.0.0.1:9001/run
+- **endpoint**: POST http://127.0.0.1:9001/tasks
 - **body**:
   ```json
   {
@@ -312,7 +234,7 @@ parameters:
     description: "自然语言指令，如：打开微信、回到桌面、切换到设置等"
 execution:
   method: POST
-  url: http://127.0.0.1:9001/run
+  url: http://127.0.0.1:9001/tasks
   body_template: |
     {"instruction": "{{instruction}}"}
 rules:
@@ -648,9 +570,9 @@ cat phone-control/SKILL.md
     <array>
         <string>/opt/homebrew/bin/llama-server</string>
         <string>--model</string>
-        <string>/Users/anshi/models/autoglm/AutoGLM-Phone-9B-Q4_K_M.gguf</string>
+        <string>$HOME/models/autoglm/AutoGLM-Phone-9B-Q4_K_M.gguf</string>
         <string>--mmproj</string>
-        <string>/Users/anshi/models/autoglm/AutoGLM-Phone-9B-mmproj.gguf</string>
+        <string>$HOME/models/autoglm/AutoGLM-Phone-9B-mmproj.gguf</string>
         <string>--ctx-size</string>
         <string>16384</string>
         <string>--host</string>
