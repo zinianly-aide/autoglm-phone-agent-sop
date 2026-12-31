@@ -147,7 +147,7 @@ git clone https://github.com/zinianly-aide/autoglm-phone-agent-sop.git ~/code/au
 接口：
 
 - `POST /tasks` 提交任务，返回 `202` 和 task_id
-- `GET /tasks/{task_id}` 查询状态（queued/running/succeeded/failed/cancelled）
+- `GET /tasks/{task_id}` 查询状态（queued/running/succeeded/failed/cancelled/timed_out）
 - `POST /tasks/{task_id}/cancel` 取消任务
 - `POST /run` 旧同步接口（兼容保留）
 - `GET /health` 健康检查
@@ -230,7 +230,9 @@ curl http://127.0.0.1:9001/tasks/<task_id>
 `POST /tasks` 是异步的：它只返回 `202` 和 `task_id`（状态 `queued`），
 **不代表任务已完成**。必须再用 `phone_agent_status` 轮询
 `GET /tasks/{task_id}`，直到状态进入终态
-（`succeeded` / `failed` / `cancelled`），才能拿到最终结果、失败原因和日志尾部。
+（`succeeded` / `failed` / `cancelled` / `timed_out`），才能拿到最终结果、失败原因和日志尾部。
+其中 `timed_out` 是执行超过 `AUTOGLM_TIMEOUT`（默认 300 秒）时服务端设置的终态，
+轮询时漏掉它会无限循环。
 只看提交确认就当成功，会漏掉执行失败。
 
 ```yaml
@@ -255,7 +257,7 @@ rules:
 
 ```yaml
 tool_name: phone_agent_status
-description: "查询 phone_agent 任务状态；每 2-5 秒轮询一次，直到 status 为 succeeded/failed/cancelled"
+description: "查询 phone_agent 任务状态；每 2-5 秒轮询一次，直到 status 为 succeeded/failed/cancelled/timed_out"
 parameters:
   task_id:
     type: string
@@ -265,7 +267,7 @@ execution:
   url: http://127.0.0.1:9001/tasks/{{task_id}}
 rules:
   - status 为 queued/running 时继续轮询，不要重复提交同一指令
-  - status 为 succeeded 才算完成；failed/cancelled 时把返回的 error/日志尾部报告给用户
+  - status 为 succeeded 才算完成；failed/cancelled/timed_out 时把返回的 error/日志尾部报告给用户（timed_out 表示执行超过 AUTOGLM_TIMEOUT，默认 300 秒）
   - 超时未到终态时报告 task_id 和最后状态，不要假定成功
 ```
 
@@ -280,7 +282,7 @@ while true; do
   STATUS=$(curl -s "http://127.0.0.1:9001/tasks/$TASK_ID" | python3 -c 'import sys,json;print(json.load(sys.stdin)["status"])')
   echo "status: $STATUS"
   case "$STATUS" in
-    succeeded|failed|cancelled) break ;;
+    succeeded|failed|cancelled|timed_out) break ;;
   esac
   sleep 3
 done
