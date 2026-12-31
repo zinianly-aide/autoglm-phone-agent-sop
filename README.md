@@ -227,9 +227,15 @@ curl http://127.0.0.1:9001/tasks/<task_id>
 
 ## OpenClaw Tool 定义（建议）
 
+`POST /tasks` 是异步的：它只返回 `202` 和 `task_id`（状态 `queued`），
+**不代表任务已完成**。必须再用 `phone_agent_status` 轮询
+`GET /tasks/{task_id}`，直到状态进入终态
+（`succeeded` / `failed` / `cancelled`），才能拿到最终结果、失败原因和日志尾部。
+只看提交确认就当成功，会漏掉执行失败。
+
 ```yaml
 tool_name: phone_agent
-description: "通过自然语言控制手机 UI 操作"
+description: "提交自然语言手机 UI 操作任务（异步，返回 task_id，需再轮询 phone_agent_status 到终态）"
 parameters:
   instruction:
     type: string
@@ -242,6 +248,45 @@ execution:
 rules:
   - 所有涉及手机 UI 的任务必须调用该 tool
   - 禁止直接使用 adb 命令
+  - 提交后必须用 phone_agent_status 轮询到终态，不得把 queued/running 当作完成
+```
+
+配套的状态查询工具：
+
+```yaml
+tool_name: phone_agent_status
+description: "查询 phone_agent 任务状态；每 2-5 秒轮询一次，直到 status 为 succeeded/failed/cancelled"
+parameters:
+  task_id:
+    type: string
+    description: "phone_agent 提交时返回的 task_id"
+execution:
+  method: GET
+  url: http://127.0.0.1:9001/tasks/{{task_id}}
+rules:
+  - status 为 queued/running 时继续轮询，不要重复提交同一指令
+  - status 为 succeeded 才算完成；failed/cancelled 时把返回的 error/日志尾部报告给用户
+  - 超时未到终态时报告 task_id 和最后状态，不要假定成功
+```
+
+轮询示例（bash）：
+
+```bash
+TASK_ID=$(curl -s -X POST http://127.0.0.1:9001/tasks \
+  -H "Content-Type: application/json" \
+  -d '{"instruction": "回到桌面并打开系统设置"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["task_id"])')
+
+while true; do
+  STATUS=$(curl -s "http://127.0.0.1:9001/tasks/$TASK_ID" | python3 -c 'import sys,json;print(json.load(sys.stdin)["status"])')
+  echo "status: $STATUS"
+  case "$STATUS" in
+    succeeded|failed|cancelled) break ;;
+  esac
+  sleep 3
+done
+
+# 终态后取完整结果（含失败原因与日志尾部）
+curl -s "http://127.0.0.1:9001/tasks/$TASK_ID"
 ```
 
 ---
