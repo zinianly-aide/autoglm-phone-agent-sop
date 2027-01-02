@@ -43,7 +43,9 @@ AUTOGLM_TIMEOUT = int(os.environ.get("AUTOGLM_TIMEOUT", "300"))
 SERVICE_PORT = int(os.environ.get("AUTOGLM_SERVICE_PORT", "9001"))
 API_TOKEN = os.environ.get("AUTOGLM_API_TOKEN", "")
 MAX_STORED_TASKS = int(os.environ.get("AUTOGLM_MAX_STORED_TASKS", "100"))
+TERMINATE_GRACE = float(os.environ.get("AUTOGLM_TERMINATE_GRACE", "5"))
 TAIL_CHARS = 2000
+TAIL_BYTES = 65536
 
 
 def build_command(instruction: str) -> list[str]:
@@ -71,6 +73,7 @@ class Task:
     error: Optional[str] = None
     _proc: Optional[asyncio.subprocess.Process] = field(default=None, repr=False)
     _runner: Optional[asyncio.Task] = field(default=None, repr=False)
+    _cancel_requested: bool = field(default=False, repr=False)
     _done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
@@ -144,23 +147,37 @@ class TaskManager:
                     task.status = "failed"
                     task.error = str(exc)
                     return
+                # stdout/stderr 由独立任务持续排空（只保留尾部），终止子进程
+                # 期间也不停。否则子进程刷屏填满管道后，kill 完 wait 也回不来，
+                # 任务和设备锁会永久卡住。
+                stdout_buf, stderr_buf = bytearray(), bytearray()
+                drains = [
+                    asyncio.create_task(self._drain(task._proc.stdout, stdout_buf)),
+                    asyncio.create_task(self._drain(task._proc.stderr, stderr_buf)),
+                ]
+                outcome = None
                 try:
-                    stdout, stderr = await asyncio.wait_for(
-                        task._proc.communicate(), timeout=AUTOGLM_TIMEOUT
-                    )
+                    await asyncio.wait_for(task._proc.wait(), timeout=AUTOGLM_TIMEOUT)
                 except asyncio.TimeoutError:
-                    await self._terminate(task)
+                    outcome = "timed_out"
+                    await self._terminate_shielded(task)
+                except asyncio.CancelledError:
+                    outcome = "cancelled"
+                    # shield：重复取消不能打断终止/回收，否则锁释放时
+                    # 子进程可能还活着，下一个任务会和它抢同一台手机。
+                    await self._terminate_shielded(task)
+                await self._join_drains(drains)
+                task.returncode = task._proc.returncode
+                task.stdout_tail = bytes(stdout_buf).decode(errors="replace")[-TAIL_CHARS:] or None
+                task.stderr_tail = bytes(stderr_buf).decode(errors="replace")[-TAIL_CHARS:] or None
+                if outcome == "timed_out" and not task._cancel_requested:
                     task.status = "timed_out"
                     task.error = f"Command timed out after {AUTOGLM_TIMEOUT} seconds"
-                    return
-                except asyncio.CancelledError:
-                    await self._terminate(task)
+                elif outcome is not None or task._cancel_requested:
                     task.status = "cancelled"
-                    raise
-                task.returncode = task._proc.returncode
-                task.stdout_tail = stdout.decode(errors="replace")[-TAIL_CHARS:] or None
-                task.stderr_tail = stderr.decode(errors="replace")[-TAIL_CHARS:] or None
-                task.status = "succeeded" if task.returncode == 0 else "failed"
+                    raise asyncio.CancelledError
+                else:
+                    task.status = "succeeded" if task.returncode == 0 else "failed"
         except asyncio.CancelledError:
             if task.status not in ("cancelled",):
                 task.status = "cancelled"
@@ -170,13 +187,47 @@ class TaskManager:
             task._done.set()
 
     @staticmethod
+    async def _drain(stream: Optional[asyncio.StreamReader], buf: bytearray) -> None:
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(8192)
+            if not chunk:
+                return
+            buf += chunk
+            del buf[:-TAIL_BYTES]
+
+    @staticmethod
+    async def _join_drains(drains: list[asyncio.Task]) -> None:
+        # 子进程退出后管道应到 EOF；若孙进程还握着管道，超时就放弃排空，
+        # 不能让它拖住设备锁。
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.gather(*drains, return_exceptions=True)),
+                timeout=TERMINATE_GRACE,
+            )
+        except asyncio.TimeoutError:
+            for drain in drains:
+                drain.cancel()
+
+    async def _terminate_shielded(self, task: Task) -> None:
+        """终止并回收子进程；期间到达的重复取消只记下，不打断回收。"""
+        terminating = asyncio.create_task(self._terminate(task))
+        while not terminating.done():
+            try:
+                await asyncio.shield(terminating)
+            except asyncio.CancelledError:
+                task._cancel_requested = True
+                continue
+
+    @staticmethod
     async def _terminate(task: Task) -> None:
         proc = task._proc
         if proc is None or proc.returncode is not None:
             return
         proc.terminate()
         try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
+            await asyncio.wait_for(proc.wait(), timeout=TERMINATE_GRACE)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -184,6 +235,12 @@ class TaskManager:
     async def cancel(self, task: Task) -> Task:
         if task._done.is_set():
             return task
+        if task._cancel_requested:
+            # 幂等：取消已在进行中，只等它收尾，不再 cancel runner，
+            # 免得打断子进程的终止/回收。
+            await task._done.wait()
+            return task
+        task._cancel_requested = True
         if task.status == "queued":
             task.status = "cancelled"
             task.finished_at = time.time()
@@ -199,7 +256,6 @@ class TaskManager:
             except asyncio.CancelledError:
                 pass
         return task
-
 
 manager = TaskManager()
 
